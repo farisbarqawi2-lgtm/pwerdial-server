@@ -7,18 +7,15 @@ app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 
-// ── In-memory call state ───────────────────────────────────────────────────
-// Maps callSid → { status, answeredBy, leadIndex, agentNumber }
+// Maps callSid → { status, agentNumber, ... }
 const calls = {};
 
-// ── POST /call — initiate an outbound call ─────────────────────────────────
+// ── POST /call — initiate an outbound call ────────────────────────────────
 app.post('/call', async (req, res) => {
   const { accountSid, authToken, fromNumber, toNumber, agentNumber, leadIndex } = req.body;
-
   if (!accountSid || !authToken || !fromNumber || !toNumber || !agentNumber) {
     return res.status(400).json({ error: 'Missing required fields' });
   }
-
   try {
     const client = twilio(accountSid, authToken);
     const baseUrl = process.env.BASE_URL || `${req.protocol}://${req.get('host')}`;
@@ -26,20 +23,16 @@ app.post('/call', async (req, res) => {
     const call = await client.calls.create({
       to: toNumber,
       from: fromNumber,
-      url: `${baseUrl}/twiml/answer?agentNumber=${encodeURIComponent(agentNumber)}`,
+      // The moment the lead picks up, Twilio immediately calls YOUR phone and bridges them together.
+      // No AMD delay, no hold music — instant connection.
+      url: `${baseUrl}/twiml/bridge?agentNumber=${encodeURIComponent(agentNumber)}&fromNumber=${encodeURIComponent(fromNumber)}`,
       statusCallback: `${baseUrl}/status`,
       statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
       statusCallbackMethod: 'POST',
-      machineDetection: 'Enable',
-      machineDetectionTimeout: 5,
-      asyncAmd: true,
-      asyncAmdStatusCallback: `${baseUrl}/amd`,
-      asyncAmdStatusCallbackMethod: 'POST',
     });
 
     calls[call.sid] = {
       status: 'initiated',
-      answeredBy: null,
       agentNumber,
       leadIndex,
       accountSid,
@@ -74,79 +67,28 @@ app.post('/hangup', async (req, res) => {
   }
 });
 
-// ── POST /status — Twilio status callback webhook ─────────────────────────
+// ── POST /status — Twilio status callback ─────────────────────────────────
 app.post('/status', (req, res) => {
   const { CallSid, CallStatus } = req.body;
   if (calls[CallSid]) {
     calls[CallSid].status = CallStatus;
+    // Map Twilio's "in-progress" to "answered" so frontend shows live alert
+    if (CallStatus === 'in-progress') calls[CallSid].status = 'answered';
     console.log(`[STATUS] ${CallSid} → ${CallStatus}`);
   }
   res.sendStatus(200);
 });
 
-// ── POST /amd — Twilio AMD (answering machine detection) webhook ──────────
-app.post('/amd', async (req, res) => {
-  const { CallSid, AnsweredBy } = req.body;
-  console.log(`[AMD] ${CallSid} → ${AnsweredBy}`);
-
-  if (!calls[CallSid]) return res.sendStatus(200);
-
-  calls[CallSid].answeredBy = AnsweredBy;
-
-  const isHuman = AnsweredBy === 'human';
-  const isMachine = ['machine_start', 'machine_end_beep', 'machine_end_silence', 'machine_end_other', 'fax'].includes(AnsweredBy);
-
-  if (isMachine) {
-    // Hang up immediately
-    try {
-      const { accountSid, authToken } = calls[CallSid];
-      const client = twilio(accountSid, authToken);
-      await client.calls(CallSid).update({ status: 'completed' });
-      calls[CallSid].status = 'voicemail';
-      console.log(`[AMD] Voicemail detected, hung up ${CallSid}`);
-    } catch (e) {
-      console.error('Hangup error:', e.message);
-    }
-  }
-
-  if (isHuman) {
-    calls[CallSid].status = 'answered';
-    // Bridge to agent — update call TwiML to dial agent
-    try {
-      const { accountSid, authToken, fromNumber, agentNumber } = calls[CallSid];
-      const client = twilio(accountSid, authToken);
-      const baseUrl = process.env.BASE_URL || `${req.protocol}://${req.get('host')}`;
-      await client.calls(CallSid).update({
-        url: `${baseUrl}/twiml/bridge?agentNumber=${encodeURIComponent(agentNumber)}`,
-        method: 'POST',
-      });
-      console.log(`[AMD] Human detected, bridging to agent for ${CallSid}`);
-    } catch (e) {
-      console.error('Bridge error:', e.message);
-    }
-  }
-
-  res.sendStatus(200);
-});
-
-// ── GET /twiml/answer — initial TwiML while AMD runs ─────────────────────
-app.all('/twiml/answer', (req, res) => {
-  res.type('text/xml');
-  // Play hold music / silence while AMD detects
-  res.send(`<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Play loop="10">https://demo.twilio.com/docs/classic.mp3</Play>
-</Response>`);
-});
-
-// ── POST /twiml/bridge — TwiML to connect lead → agent ───────────────────
+// ── POST /twiml/bridge — instantly dials agent when lead picks up ─────────
+// This runs the moment the lead answers. Twilio calls the agent number,
+// and when the agent picks up their phone they're live with the lead.
 app.all('/twiml/bridge', (req, res) => {
   const agentNumber = req.query.agentNumber || req.body.agentNumber;
+  const fromNumber  = req.query.fromNumber  || req.body.fromNumber;
   res.type('text/xml');
   res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Say voice="Polly.Joanna">Please hold, connecting you now.</Say>
-  <Dial callerId="${req.query.from || agentNumber}" timeout="30" record="do-not-record">
+  <Dial callerId="${fromNumber}" timeout="30" timeLimit="3600">
     <Number>${agentNumber}</Number>
   </Dial>
 </Response>`);
@@ -155,5 +97,5 @@ app.all('/twiml/bridge', (req, res) => {
 // ── Health check ───────────────────────────────────────────────────────────
 app.get('/', (req, res) => res.json({ status: 'PowerDial server running' }));
 
-const PORT = process.env.PORT || 3001;
-app.listen(PORT, () => console.log(`PowerDial server on port ${PORT}`));
+const PORT = process.env.PORT || 8080;
+app.listen(PORT, () => console.log(`PowerDial server running on port ${PORT}`));
